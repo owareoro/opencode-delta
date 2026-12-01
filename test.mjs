@@ -5,7 +5,10 @@ import crypto from 'node:crypto';
 import zlib from 'node:zlib';
 import worker, { applyRecipe } from './worker.mjs';
 import { makeRecipe, encodeRecipe } from './diff.mjs';
-import { createShim, configFromEnv } from './shim.mjs';
+import { createShim, configFromEnv, loadStats, saveStats, sweepPins } from './shim.mjs';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 
 // ---------------------------------------------------------------- helpers
 const listen = (server) => new Promise((r) => server.listen(0, '127.0.0.1', () => r(server.address().port)));
@@ -618,4 +621,73 @@ test('worker: secret path, token and target allowlist', async () => {
     await ok.text();
     assert.equal(t.up.seen.length, 1);
   } finally { await t.stop(); }
+});
+
+test('config: pin TTL, stats file and save interval are configurable', () => {
+  const cfg = configFromEnv({ PIN_TTL_MS: '1000', STATS_FILE: '/tmp/stats.json', STATS_SAVE_MS: '5000' });
+  assert.equal(cfg.pinTtlMs, 1000);
+  assert.equal(cfg.statsFile, '/tmp/stats.json');
+  assert.equal(cfg.statsSaveMs, 5000);
+  assert.equal(configFromEnv({ PIN_TTL_MS: '0' }).pinTtlMs, 0);
+  assert.equal(configFromEnv({ STATS_SAVE_MS: '10' }).statsSaveMs, 60000);
+  assert.equal(configFromEnv({}).pinTtlMs, 86400000);
+});
+
+test('stats: saveStats/loadStats round-trip counters and lastError', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'delta-stats-'));
+  try {
+    const file = join(dir, 'nested', 'stats.json');
+    const lastError = { status: 429, body: 'overloaded', at: '2026-11-30T06:46:59.066Z' };
+    const stats = { requests: 7, delta: 6, stores: 2, lastMs: 123, lastError };
+    saveStats(stats, file);
+    stats.requests = 0; stats.lastMs = 0; delete stats.lastError;
+    loadStats(stats, file);
+    assert.equal(stats.requests, 7);
+    assert.equal(stats.delta, 6);
+    assert.equal(stats.lastMs, 123);
+    assert.deepEqual(stats.lastError, lastError);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('stats: createShim restores counters from STATS_FILE', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'delta-shim-stats-'));
+  try {
+    const file = join(dir, 'stats.json');
+    saveStats({ requests: 21, stores: 3 }, file);
+    const cfg = { ...configFromEnv({}), statsFile: file, quiet: true };
+    const { server, stats } = createShim(cfg);
+    assert.equal(stats.requests, 21);
+    assert.equal(stats.stores, 3);
+    await listen(server);
+    await close(server);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('shim: sweepPins drops only pins older than the TTL', () => {
+  const now = 1000000;
+  const pinned = new Map([
+    ['old', { at: now - 86400001 }],
+    ['edge', { at: now - 86400000 }],
+    ['new', { at: now - 1000 }],
+  ]);
+  assert.equal(sweepPins(pinned, 86400000, now), 1);
+  assert.deepEqual([...pinned.keys()], ['edge', 'new']);
+  assert.equal(sweepPins(pinned, 0, now), 0);
+  assert.equal(sweepPins(pinned, 1000, now), 1);
+});
+
+test('shim: health endpoint reports human-readable byte sizes', async () => {
+  const cfg = { ...configFromEnv({}), quiet: true };
+  const { server, stats } = createShim(cfg);
+  try {
+    stats.origBytes = 40045605307;
+    stats.wireBytes = 985414320;
+    stats.fallbackWireBytes = 706048639;
+    const port = await listen(server);
+    const body = await (await fetch(`http://127.0.0.1:${port}/__shim/health`)).json();
+    assert.equal(body.stats.origBytes, '37.3 GB');
+    assert.equal(body.stats.wireBytes, '939.8 MB');
+    assert.equal(body.stats.fallbackWireBytes, '673.3 MB');
+    assert.equal(typeof body.stats.requests, 'number');
+  } finally { await close(server); }
 });

@@ -21,12 +21,17 @@
 //   BASE_MIN        minimum shared prefix to bother with a base (default 4096)
 //   CACHE_MB        memory for remembered bodies (default 256)
 //   CACHE_COUNT     max remembered bodies, i.e. roughly concurrent sessions (default 16)
+//   PIN_TTL_MS      max age of a committed pin in ms, default 86400000 (0 disables sweep)
+//   STATS_FILE      path to persist stats across restarts (default: none)
+//   STATS_SAVE_MS   interval for stat snapshots in ms, default 60000 (min 1000)
 //   FALLBACK_DIRECT "0" to disable falling back to a direct upstream call if the Worker is broken
 //   ALLOW_INSECURE  "1" allows http:// targets (tests only)
 
 import http from 'node:http';
 import crypto from 'node:crypto';
 import zlib from 'node:zlib';
+import { readFileSync, writeFileSync, renameSync, mkdirSync } from 'node:fs';
+import { dirname } from 'node:path';
 import { once } from 'node:events';
 import { promisify } from 'node:util';
 import { pathToFileURL } from 'node:url';
@@ -62,6 +67,11 @@ export function configFromEnv(env = process.env) {
     cacheCount: Number(env.CACHE_COUNT) || 16,
     maxBody: 256 * MiB,
     fallbackDirect: env.FALLBACK_DIRECT !== '0',
+    pinTtlMs: Number.isFinite(Number(env.PIN_TTL_MS)) && Number(env.PIN_TTL_MS) >= 0
+      ? Number(env.PIN_TTL_MS) : 86400000,
+    statsFile: env.STATS_FILE || '',
+    statsSaveMs: Number.isFinite(Number(env.STATS_SAVE_MS)) && Number(env.STATS_SAVE_MS) >= 1000
+      ? Number(env.STATS_SAVE_MS) : 60000,
     // auto: gzip the fallback only if the incoming request was compressed; 1/0 force it.
     fallbackGzip: env.FALLBACK_GZIP === '1' ? true : env.FALLBACK_GZIP === '0' ? false : 'auto',
     pinBase: env.PIN_BASE !== '0',
@@ -88,6 +98,50 @@ class BodyCache {
 const sha256 = (buf) => crypto.createHash('sha256').update(buf).digest('hex');
 const kb = (n) => `${(n / 1024).toFixed(1)}K`;
 
+/** Byte counts in the health response are for humans; counters and timings stay numeric. */
+export function humanBytes(n) {
+  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+  let v = n, i = 0;
+  while (v >= 1024 && i < units.length - 1) { v /= 1024; i++; }
+  return `${i === 0 ? v : v.toFixed(1)} ${units[i]}`;
+}
+
+/** Write a stats snapshot atomically. No-op when no file is configured. */
+export function saveStats(stats, file) {
+  if (!file) return;
+  mkdirSync(dirname(file), { recursive: true });
+  const tmp = `${file}.tmp`;
+  writeFileSync(tmp, JSON.stringify({ savedAt: new Date().toISOString(), stats }));
+  renameSync(tmp, file);
+}
+
+/** Restore counters from a saveStats snapshot. A missing or corrupt file is ignored. */
+export function loadStats(stats, file) {
+  if (!file) return;
+  try {
+    const saved = JSON.parse(readFileSync(file, 'utf8'))?.stats;
+    if (!saved || typeof saved !== 'object') return;
+    for (const k of new Set([...Object.keys(stats), 'lastError'])) {
+      const v = saved[k];
+      if (typeof stats[k] === 'number' && Number.isFinite(v)) stats[k] = v;
+      else if (k === 'lastError' && v && typeof v === 'object' && !Array.isArray(v)) stats[k] = v;
+    }
+  } catch (e) {
+    console.error('[shim] could not load stats from', file, '-', e.message);
+  }
+}
+
+/** Drop pins whose last committed base is older than ttlMs. Returns the count removed. */
+export function sweepPins(pinned, ttlMs, now = Date.now()) {
+  if (!(ttlMs > 0)) return 0;
+  const cutoff = now - ttlMs;
+  let n = 0;
+  for (const [k, v] of pinned) {
+    if (v.at < cutoff) { pinned.delete(k); n++; }
+  }
+  return n;
+}
+
 export function createShim(cfg) {
   const cache = new BodyCache(cfg.cacheBytes, cfg.cacheCount);
   const stats = {
@@ -103,6 +157,19 @@ export function createShim(cfg) {
   );
   const log = (...a) => { if (!cfg.quiet) console.error('[shim]', ...a); };
   const trace = (...a) => { if (cfg.trace) console.error('[trace]', ...a); };
+
+  loadStats(stats, cfg.statsFile);
+  if (cfg.statsFile) {
+    const t = setInterval(() => saveStats(stats, cfg.statsFile), cfg.statsSaveMs);
+    t.unref();
+  }
+  if (cfg.pinTtlMs > 0) {
+    const t = setInterval(() => {
+      const n = sweepPins(pinned, cfg.pinTtlMs);
+      if (n) log(`swept ${n} expired pin(s)`);
+    }, Math.min(cfg.pinTtlMs, 3600000));
+    t.unref();
+  }
 
   // ---------- target resolution + allowlist ----------
   function hostAllowed(h) {
@@ -366,8 +433,10 @@ export function createShim(cfg) {
       res.writeHead(403); return res.end('forbidden');
     }
     if (req.url === '/__shim/health') {
+      const view = { ...stats };
+      for (const k of ['origBytes', 'wireBytes', 'incomingBytes', 'fallbackWireBytes']) view[k] = humanBytes(stats[k]);
       res.writeHead(200, { 'content-type': 'application/json' });
-      return res.end(JSON.stringify({ ok: true, stats, pinnedBases: pinned.size, pinnedKeys: [...pinned.keys()], cachedBodies: cache.m.size, cachedBytes: cache.bytes }));
+      return res.end(JSON.stringify({ ok: true, stats: view, pinnedBases: pinned.size, pinnedKeys: [...pinned.keys()], cachedBodies: cache.m.size, cachedBytes: humanBytes(cache.bytes) }));
     }
     const target = resolveTarget(req.url);
     if (!target) { res.writeHead(404); return res.end('unknown or disallowed target'); }
@@ -411,7 +480,11 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   if (!cfg.workerUrl || !cfg.token) {
     console.error('Set WORKER_URL and SHIM_TOKEN (see README). Running as a plain allowlisted proxy, no delta.');
   }
-  const { server } = createShim(cfg);
+  const { server, stats } = createShim(cfg);
+  // node --watch sends SIGTERM on a source edit; save before it exits so a restart is cheap.
+  const shutdown = () => { saveStats(stats, cfg.statsFile); process.exit(0); };
+  process.on('SIGTERM', shutdown);
+  process.on('SIGINT', shutdown);
   server.listen(cfg.port, cfg.host, () => {
     console.error(`[shim] listening on http://${cfg.host}:${cfg.port}  allow=${cfg.allowHosts.join(',')}  worker=${cfg.workerUrl ? 'yes' : 'NO'}`);
   });
