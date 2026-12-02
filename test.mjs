@@ -49,6 +49,27 @@ function fakeKV() {
   };
 }
 
+function fakeR2() {
+  const m = new Map();
+  let writes = 0, failWrites = false;
+  return {
+    store: m,
+    set failWrites(v) { failWrites = v; },
+    get writes() { return writes; },
+    async get(k) {
+      const body = m.get(k)?.body;
+      return body
+        ? { arrayBuffer: async () => body.buffer.slice(body.byteOffset, body.byteOffset + body.byteLength) }
+        : null;
+    },
+    async put(k, v, opts) {
+      if (failWrites) throw new Error('R2 write failed');
+      m.set(k, { body: Buffer.from(v), customMetadata: opts?.customMetadata || null });
+      writes++;
+    },
+  };
+}
+
 async function startUpstream() {
   const seen = [];
   const server = http.createServer(async (req, res) => {
@@ -67,9 +88,10 @@ async function startUpstream() {
 
 async function startWorker(overrides = {}) {
   const kv = fakeKV();
+  const r2 = fakeR2();
   const state = { requests: 0, fail: false };
   const env = {
-    PATH_SECRET: 's3cret', SHIM_TOKEN: 'tok', ALLOW_HOSTS: '127.0.0.1', ALLOW_HTTP: '1', KV: kv,
+    PATH_SECRET: 's3cret', SHIM_TOKEN: 'tok', ALLOW_HOSTS: '127.0.0.1', ALLOW_HTTP: '1', KV: kv, R2: r2,
     ENC_KEY: Buffer.from('0123456789abcdef0123456789abcdef').toString('base64'),
     ...overrides,
   };
@@ -89,7 +111,7 @@ async function startWorker(overrides = {}) {
     res.end();
     await Promise.all(pending);
   });
-  return { server, kv, state, env, port: await listen(server) };
+  return { server, kv, r2, state, env, port: await listen(server) };
 }
 
 async function startAll(shimOverrides = {}, workerOverrides = {}) {
@@ -690,4 +712,86 @@ test('shim: health endpoint reports human-readable byte sizes', async () => {
     assert.equal(body.stats.fallbackWireBytes, '673.3 MB');
     assert.equal(typeof body.stats.requests, 'number');
   } finally { await close(server); }
+});
+
+test('worker: R2 mode stores encrypted bases in the bucket and leaves KV untouched', async () => {
+  const t = await startAll({ storeDeltaMin: 1000000, storeAgeMs: 3600000 }, { STORE_MODE: 'R2' });
+  try {
+    const s = session();
+    let body, firstBody;
+    for (let i = 0; i < 4; i++) {
+      s.add(16);
+      body = s.body();
+      if (i === 0) firstBody = body;
+      const r = await post(`${t.base}/zen/v1/messages`, body);
+      assert.equal(r.status, 200); await r.text();
+      assert.ok(t.up.seen.at(-1).body.equals(body));
+    }
+    assert.equal(t.w.r2.writes, 1);
+    assert.equal(t.w.kv.writes, 0);
+    assert.equal(t.shim.stats.misses, 0);
+
+    const [key, entry] = [...t.w.r2.store.entries()][0];
+    assert.ok(key.startsWith('b/'));
+    assert.ok(!entry.body.includes(Buffer.from('cache_control')), 'plaintext leaked into R2');
+    assert.equal(entry.body.length, firstBody.length + 28); // 12-byte IV + 16-byte tag, no marker
+    assert.equal(entry.customMetadata.size, String(firstBody.length));
+    assert.equal(entry.customMetadata.stored, String(entry.body.length));
+    assert.ok(Number(entry.customMetadata.t) > 0);
+  } finally { await t.stop(); }
+});
+
+test('worker: a missing R2 object 409s and recovers', async () => {
+  const t = await startAll({ storeDeltaMin: 1000000, storeAgeMs: 3600000 }, { STORE_MODE: 'R2' });
+  try {
+    const s = session(); s.add(16);
+    await (await post(`${t.base}/zen/v1/messages`, s.body())).text();
+    const [key] = [...t.w.r2.store.keys()];
+    t.w.r2.store.delete(key);
+
+    s.add(16);
+    const body = s.body();
+    const r = await post(`${t.base}/zen/v1/messages`, body);
+    assert.equal(r.status, 200); await r.text();
+    assert.ok(t.up.seen.at(-1).body.equals(body));
+    assert.equal(t.shim.stats.misses, 1);
+    assert.equal(t.w.r2.writes, 2);
+  } finally { await t.stop(); }
+});
+
+test('worker: R2 mode keeps using the old base when bucket writes fail', async () => {
+  const t = await startAll({ storeDeltaMin: 1000000, storeAgeMs: 3600000 }, { STORE_MODE: 'R2' });
+  try {
+    const s = session();
+    const turn = async () => {
+      s.add(16);
+      const body = s.body();
+      const r = await post(`${t.base}/zen/v1/messages`, body);
+      assert.equal(r.status, 200); await r.text();
+      assert.ok(t.up.seen.at(-1).body.equals(body));
+    };
+    for (let i = 0; i < 3; i++) await turn();
+    assert.equal(t.w.r2.writes, 1);
+    t.w.r2.failWrites = true;
+    const before = t.shim.stats.wireBytes;
+    for (let i = 0; i < 3; i++) await turn();
+    assert.equal(t.w.r2.writes, 1);
+    assert.equal(t.shim.stats.misses, 0);
+    assert.ok(t.shim.stats.wireBytes - before < 60 * 1024);
+  } finally { await t.stop(); }
+});
+
+test('worker: rejects an unknown STORE_MODE', async () => {
+  const t = await startAll({}, { STORE_MODE: 's3' });
+  try {
+    const r = await fetch(`http://127.0.0.1:${t.w.port}/s3cret/relay`, {
+      method: 'POST',
+      headers: {
+        'x-shim-token': 'tok', 'x-delta-target': `http://127.0.0.1:${t.up.port}/x`, 'x-delta-len': '1',
+      },
+      body: Buffer.from([2, 0, 0, 0, 1, 65]),
+    });
+    assert.equal(r.status, 500);
+    assert.equal(await r.text(), 'bad STORE_MODE');
+  } finally { await t.stop(); }
 });

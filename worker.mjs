@@ -1,11 +1,13 @@
 // worker.mjs — deliberately dumb relay. No JSON, no session logic.
 //   1. check secret path + token
-//   2. read the recipe (optionally gzip), fetch the base body from KV by hash
-//   3. splice bytes into the full request body, store it in KV under its hash
+//   2. read the recipe (optionally gzip), fetch the base body from the configured store by hash
+//   3. splice bytes into the full request body, store it under its hash
 //   4. forward it to the (allowlisted) upstream and stream the response straight back
 //
 // Bindings / config:
-//   KV            KV namespace            (binding)
+//   KV            KV namespace            (binding, used when STORE_MODE=KV)
+//   R2            R2 bucket               (binding, required when STORE_MODE=R2)
+//   STORE_MODE    "KV" (default) or "R2": which store holds base bodies
 //   PATH_SECRET   unguessable path part   (secret)  -> POST /<PATH_SECRET>/relay
 //   SHIM_TOKEN    shared token            (secret)  -> x-shim-token header
 //   ALLOW_HOSTS   comma list, default "opencode.ai", "*.example.com" allowed
@@ -65,6 +67,31 @@ async function decodeStored(bytes, key) {
   return new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv }, key, ct));
 }
 
+/** Base bodies are content-addressed; the encrypted payload is identical in both stores. */
+async function readStored(env, mode, hash) {
+  if (mode === 'KV') {
+    const b = await env.KV.get(`b:${hash}`, 'arrayBuffer');
+    return b ? new Uint8Array(b) : null;
+  }
+  const o = await env.R2.get(`b/${hash}`);
+  return o ? new Uint8Array(await o.arrayBuffer()) : null;
+}
+
+async function writeStored(env, mode, hash, payload, size) {
+  const now = Date.now();
+  if (mode === 'KV') {
+    return env.KV.put(`b:${hash}`, payload, {
+      expirationTtl: Math.max(60, Number(env.KV_TTL) || 14400),
+      // Dashboard "size" counts all KV versions; these are the real logical sizes.
+      metadata: { t: now, size, stored: payload.length },
+    });
+  }
+  // R2 has no per-object TTL; a bucket lifecycle rule expires objects after a day.
+  return env.R2.put(`b/${hash}`, payload, {
+    customMetadata: { t: String(now), size: String(size), stored: String(payload.length) },
+  });
+}
+
 function reply(status, text, extra = {}) {
   return new Response(text, { status, headers: { 'x-delta-worker': '1', ...extra } });
 }
@@ -114,7 +141,10 @@ export function applyRecipe(base, recipe, outLen) {
 
 export default {
   async fetch(req, env, ctx) {
-    if (!env.PATH_SECRET || !env.SHIM_TOKEN || !env.KV || !env.ENC_KEY) return new Response('misconfigured', { status: 500 });
+    const mode = String(env.STORE_MODE || 'KV').toUpperCase();
+    if (mode !== 'KV' && mode !== 'R2') return reply(500, 'bad STORE_MODE');
+    if (!env.PATH_SECRET || !env.SHIM_TOKEN || !env.ENC_KEY ||
+        (mode === 'KV' ? !env.KV : !env.R2)) return new Response('misconfigured', { status: 500 });
     const key = await encKey(env);
 
     const url = new URL(req.url);
@@ -153,9 +183,11 @@ export default {
     // --- base ---
     let base = null;
     if (baseHash) {
-      const b = await env.KV.get(`b:${baseHash}`, 'arrayBuffer');
+      let b;
+      try { b = await readStored(env, mode, baseHash); }
+      catch { return reply(409, 'base unreadable', { 'x-delta-miss': '1' }); }
       if (!b) return reply(409, 'base missing', { 'x-delta-miss': '1' });
-      try { base = await decodeStored(new Uint8Array(b), key); }
+      try { base = await decodeStored(b, key); }
       catch { return reply(409, 'base unreadable', { 'x-delta-miss': '1' }); }
     }
 
@@ -173,11 +205,9 @@ export default {
       const waitMs = Number.isFinite(waitRaw) ? waitRaw : 500;
       // Only wait briefly on the critical path. Slow writes continue via waitUntil and still
       // advance the pin (the 409 path in the shim recovers if the write ultimately fails).
-      const settled = encodeStored(out, key).then((payload) => env.KV.put(`b:${resultHash}`, payload, {
-        expirationTtl: Math.max(60, Number(env.KV_TTL) || 14400),
-        // Dashboard "size" counts all KV versions; these are the real logical sizes.
-        metadata: { t: Date.now(), size: out.length, stored: payload.length },
-      })).then(() => 'ok', () => 'fail');
+      const settled = encodeStored(out, key)
+        .then((payload) => writeStored(env, mode, resultHash, payload, out.length))
+        .then(() => 'ok', () => 'fail');
       let timer;
       const timedOut = new Promise((resolve) => { timer = setTimeout(() => resolve('timeout'), waitMs); });
       const outcome = await Promise.race([settled, timedOut]);

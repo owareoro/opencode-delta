@@ -5,7 +5,7 @@ Cut the bytes OpenCode uploads each turn. OpenCode re-sends the whole conversati
 ```
 OpenCode --(localhost, full body)--> shim --(recipe: ~0.2 KB)--> Worker --(full body)--> model API
                                       |                            |
-                             byte diff, allowlist,         auth, KV lookup, byte splice,
+                             byte diff, allowlist,         auth, base lookup, byte splice,
                              fallback                      forward, stream back
 ```
 
@@ -13,7 +13,7 @@ Real-world result on a Go session: a **702 KB** request body became **~0.2 KB** 
 
 ## How it works
 
-- **Worker** (`worker.mjs`): deliberately dumb relay. Checks an unguessable path and a shared token, loads the previous body from KV by SHA-256 hash, applies the shim's copy/insert recipe, stores the new body, forwards to the allowlisted upstream, streams the response back.
+- **Worker** (`worker.mjs`): deliberately dumb relay. Checks an unguessable path and a shared token, loads the previous body from the configured store (KV or R2) by SHA-256 hash, applies the shim's copy/insert recipe, stores the new body, forwards to the allowlisted upstream, streams the response back.
 - **Shim** (`shim.mjs`, `diff.mjs`): all the clever work. Byte-level diff against the most similar remembered body (no JSON parsing), host allowlist, pass-through for non-chat requests, and automatic fallback to a direct call if the Worker is unavailable.
 - Only `POST` requests to `chat/completions`, `messages`, or `responses` use the delta path. Everything else (`GET /models`, auth, etc.) goes straight to the upstream.
 
@@ -33,6 +33,15 @@ npx wrangler kv namespace create KV
 ```
 
 Paste the returned namespace ID into your local `wrangler.toml` where it says `REPLACE_WITH_KV_NAMESPACE_ID` (`wrangler.toml` is gitignored; `wrangler.toml.example` is the tracked template).
+
+To store bases in R2 instead, create the bucket and give it a 1-day expiry rule, then set `STORE_MODE = "R2"` in `wrangler.toml`:
+
+```sh
+npx wrangler r2 bucket create opencode-delta-bases
+npx wrangler r2 bucket lifecycle add opencode-delta-bases expire-bases b/ --expire-days 1
+```
+
+Both bindings stay in the config; `STORE_MODE` selects one backend at runtime. There is no cross-read between them.
 
 Generate three secrets and upload them:
 
@@ -130,12 +139,14 @@ Worker (`wrangler.toml` / secrets):
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `KV` | — | KV namespace binding |
+| `R2` | — | R2 bucket binding (required when `STORE_MODE=R2`) |
 | `PATH_SECRET` | — | Secret path component |
 | `SHIM_TOKEN` | — | Shared token |
-| `ENC_KEY` | — | Base64 32-byte AES-GCM key for KV bodies (required) |
+| `ENC_KEY` | — | Base64 32-byte AES-GCM key for stored bodies (required) |
 | `ALLOW_HOSTS` | `opencode.ai` | Upstream allowlist |
-| `KV_TTL` | `14400` | Seconds a stored body lives |
-| `STORE_WAIT_MS` | `50` | Max time to wait for a KV write before finishing it in the background (`0` = always background) |
+| `STORE_MODE` | `KV` | `KV` or `R2`; which store holds base bodies |
+| `KV_TTL` | `14400` | Seconds a stored body lives in KV mode only |
+| `STORE_WAIT_MS` | `50` | Max time to wait for a store write before finishing it in the background (`0` = always background) |
 | `MAX_BODY` | `64 MiB` | Maximum rebuilt body |
 | `UPSTREAM_API_KEY` | — | Optional injected key (untested against Zen) |
 
@@ -147,6 +158,7 @@ Worker (`wrangler.toml` / secrets):
 ## Limits and caveats
 
 - **Free KV:** 100,000 reads/day and 1,000 writes/day (per account, shared across Workers), 1 GB storage, 25 MiB max value. Paid Workers removes the cap.
+- **R2 mode:** `STORE_MODE = "R2"` stores bases as `b/<hash>` objects in the bucket from `[[r2_buckets]]`; it is a single backend, so flipping modes makes existing bases invisible and each session pays one full resend before re-storing. R2 has no per-object TTL — the bucket lifecycle rule expires bases after 1 day instead of KV's `KV_TTL` — and the 25 MiB cap applies in both modes. R2's free tier (10 GB, 1M writes and 10M reads per month) avoids KV's daily write cliff.
 - **Storage size:** each key's metadata has `size` (plaintext body bytes) and `stored` (encrypted bytes on disk). The Cloudflare dashboard's size figure counts all retained KV versions, so it can be much larger than the sum of current values. To see the logical total: `npx wrangler kv key list --namespace-id <id> --remote` and sum `metadata.size`.
 - **Encryption scope:** KV bodies are encrypted at rest, so a dashboard/API reader sees ciphertext. The Worker still sees plaintext because it rebuilds the body and forwards it upstream; the shim's in-memory cache is plaintext too. This is not end-to-end encryption.
 - **Base pinning saves writes:** the shim decides when to commit a new base — only when the recipe grows past `STORE_DELTA_MIN` or the base ages past `STORE_AGE_MAX`. Several turns reuse the same KV value. Pinning is per `x-opencode-session`, so concurrent sessions don't churn each other's base (requests without a session header share a `default` pin). If a write fails (e.g. the daily quota runs out), the shim keeps using the old base, so deltas continue with that prefix rather than re-uploading every turn. If a write exceeds `STORE_WAIT_MS`, the Worker finishes it in the background and reports the new base immediately — latency stays bounded and the base still advances. A 409 (base evicted or expired, or a background write that hasn't landed yet) clears that session's pin, then retries a delta against up to three other cached bodies before resorting to a full resend. That middle step avoids a full upload when a confirmed older base is still in KV. Pins are also swept after `PIN_TTL_MS` (default 24 h) so abandoned sessions cannot hold their base bodies forever; `PIN_TTL_MS=0` disables that sweep.
@@ -164,7 +176,7 @@ Worker (`wrangler.toml` / secrets):
 npm test
 ```
 
-32 tests: diff round-trips, a 12-turn session, streaming, KV loss, fallback, compressed requests, gzip fallback negotiation, base reuse, age refresh, per-session pinning, write-quota failure, slow-write timeout, 409 alternative-base retry, zero-wait failed-write recovery, encrypted stores, old marked-store reads, size metadata, config parsing, stats persistence/restore, pin sweeping, human-readable health sizes, allowlists. Tested against a mock upstream and `wrangler dev --local`; not against every deployed provider.
+36 tests: diff round-trips, a 12-turn session, streaming, KV loss, fallback, compressed requests, gzip fallback negotiation, base reuse, age refresh, per-session pinning, write-quota failure, slow-write timeout, 409 alternative-base retry, zero-wait failed-write recovery, encrypted stores, old marked-store reads, size metadata, config parsing, stats persistence/restore, pin sweeping, human-readable health sizes, allowlists, R2-mode stores/409 recovery/failed writes/mode validation. Tested against a mock upstream and `wrangler dev --local`; not against every deployed provider.
 
 ## License
 

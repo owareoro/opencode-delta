@@ -7,10 +7,16 @@ compatibility_date = "2025-09-01"
 binding = "KV"
 id = "REPLACE_WITH_KV_NAMESPACE_ID"
 
+# npx wrangler r2 bucket create opencode-delta-bases
+[[r2_buckets]]
+binding = "R2"
+bucket_name = "opencode-delta-bases"
+
 [vars]
 ALLOW_HOSTS = "opencode.ai"
 KV_TTL = "14400"
 STORE_WAIT_MS = "50"
+STORE_MODE = "KV"
 
 # Secrets (not stored in this file):
 #   npx wrangler secret put PATH_SECRET        # e.g. output of: openssl rand -hex 24
