@@ -89,7 +89,7 @@ async function startUpstream() {
 async function startWorker(overrides = {}) {
   const kv = fakeKV();
   const r2 = fakeR2();
-  const state = { requests: 0, fail: false };
+  const state = { requests: 0, fail: false, status: 0, noHeader: false };
   const env = {
     PATH_SECRET: 's3cret', SHIM_TOKEN: 'tok', ALLOW_HOSTS: '127.0.0.1', ALLOW_HTTP: '1', KV: kv, R2: r2,
     ENC_KEY: Buffer.from('0123456789abcdef0123456789abcdef').toString('base64'),
@@ -99,6 +99,8 @@ async function startWorker(overrides = {}) {
     const chunks = []; for await (const c of req) chunks.push(c);
     state.requests++;
     if (state.fail) { res.writeHead(502); return res.end('bad gateway'); }
+    if (state.status) { res.writeHead(state.status); return res.end('bad'); }
+    if (state.noHeader) { res.writeHead(200, { 'content-type': 'application/json' }); return res.end('{}'); }
     const request = new Request('http://worker.test' + req.url, {
       method: req.method, headers: req.headers, body: req.method === 'GET' ? undefined : Buffer.concat(chunks),
     });
@@ -794,4 +796,58 @@ test('worker: rejects an unknown STORE_MODE', async () => {
     assert.equal(r.status, 500);
     assert.equal(await r.text(), 'bad STORE_MODE');
   } finally { await t.stop(); }
+});
+
+async function fallbackPost(t) {
+  const s = session(); s.add(40);
+  const body = s.body();
+  const r = await post(`${t.base}/zen/v1/chat/completions`, body);
+  assert.equal(r.status, 200); await r.text();
+  assert.ok(t.up.seen.at(-1).body.equals(body));
+  return body;
+}
+
+test('shim: 5xx fallback tags fb5xx and counts the wasted Worker upload', async () => {
+  const t = await startAll();
+  try {
+    t.w.state.fail = true;
+    const body = await fallbackPost(t);
+    const s = t.shim.stats;
+    assert.equal(s.fallbacks, 1);
+    assert.equal(s.fb5xx, 1);
+    assert.equal(s.fbNetwork, 0); assert.equal(s.fb4xx, 0); assert.equal(s.fbNoHeader, 0);
+    assert.equal(s.fallbackWireBytes, body.length); // direct-only
+    assert.ok(s.wireBytes > s.fallbackWireBytes, 'wireBytes must include the failed Worker upload');
+  } finally { await t.stop(); }
+});
+
+test('shim: network fallback tags fbNetwork with no Worker bytes on the wire', async () => {
+  const t = await startAll({ workerUrl: 'http://127.0.0.1:1/s3cret' });
+  try {
+    const body = await fallbackPost(t);
+    const s = t.shim.stats;
+    assert.equal(s.fallbacks, 1);
+    assert.equal(s.fbNetwork, 1);
+    assert.equal(s.fb4xx, 0); assert.equal(s.fb5xx, 0); assert.equal(s.fbNoHeader, 0);
+    assert.equal(s.fallbackWireBytes, body.length);
+    assert.equal(s.wireBytes, body.length);
+  } finally { await t.stop(); }
+});
+
+test('shim: 4xx and missing-header fallbacks get their own counters', async () => {
+  for (const [setup, reason] of [
+    [(t) => { t.w.state.status = 400; }, 'fb4xx'],
+    [(t) => { t.w.state.noHeader = true; }, 'fbNoHeader'],
+  ]) {
+    const t = await startAll();
+    try {
+      setup(t);
+      const body = await fallbackPost(t);
+      const s = t.shim.stats;
+      assert.equal(s.fallbacks, 1);
+      assert.equal(s[reason], 1);
+      assert.equal(s.fallbackWireBytes, body.length);
+      assert.ok(s.wireBytes > s.fallbackWireBytes);
+    } finally { await t.stop(); }
+  }
 });

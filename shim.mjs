@@ -148,6 +148,7 @@ export function createShim(cfg) {
     requests: 0, delta: 0, passthrough: 0, fullUploads: 0, misses: 0, fallbacks: 0,
     origBytes: 0, wireBytes: 0, incomingBytes: 0, compressedRequests: 0, fallbackWireBytes: 0,
     totalMs: 0, lastMs: 0, workerMs: 0, pipeMs: 0, stores: 0, altBaseRetries: 0,
+    fbNetwork: 0, fb5xx: 0, fb4xx: 0, fbNoHeader: 0,
   };
   // One committed base per OpenCode session, so concurrent sessions don't churn each other's base.
   const pinned = new Map();
@@ -392,14 +393,21 @@ export function createShim(cfg) {
     const workerBroke = !r || !r.headers.get('x-delta-worker');
     if (workerBroke && cfg.fallbackDirect) {
       stats.fallbacks++;
+      const reason = !r ? 'fbNetwork'
+        : r.status >= 500 ? 'fb5xx'
+        : r.status >= 400 ? 'fb4xx'
+        : 'fbNoHeader';
+      stats[reason]++;
       const useGzip = cfg.fallbackGzip === true ||
         (cfg.fallbackGzip === 'auto' && !!req._decodedEncoding && req._decodedEncoding !== 'identity');
-      log(`!! Worker unavailable (${r ? `HTTP ${r.status}` : 'network error'}); sending DIRECT` +
-        (useGzip ? ' gzip' : ' full body') + ` ${kb(body.length)}`);
+      log(`!! Worker unavailable [${reason}] (${r ? `HTTP ${r.status}` : `network error: ${err?.cause?.code || err?.message || 'unknown'}`}); ` +
+        `wasted ${kb(totalWire)} on Worker; sending DIRECT` + (useGzip ? ' gzip' : ' full body') + ` ${kb(body.length)}`);
       if (r) await r.arrayBuffer().catch(() => {});
       stats.origBytes += body.length;
-      const wire = await passthrough(req, res, target, body, signal, { gzip: !!useGzip });
-      stats.wireBytes += wire; stats.fallbackWireBytes += wire;
+      const directWire = await passthrough(req, res, target, body, signal, { gzip: !!useGzip });
+      // The failed Worker upload was real bytes on the wire too; fallbackWireBytes stays direct-only.
+      stats.wireBytes += directWire + totalWire;
+      stats.fallbackWireBytes += directWire;
       return;
     }
     if (!r) throw new Error('Worker unreachable');
