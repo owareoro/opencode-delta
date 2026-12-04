@@ -33,6 +33,7 @@ import zlib from 'node:zlib';
 import { readFileSync, writeFileSync, renameSync, mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { once } from 'node:events';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import { pathToFileURL } from 'node:url';
 import { commonLen, makeRecipe, encodeRecipe, encodeFull } from './diff.mjs';
@@ -343,14 +344,28 @@ export function createShim(cfg) {
       p.recipe.length >= cfg.storeDeltaMin || age >= cfg.storeAgeMs;
     let store = body.length >= cfg.storeMin && shouldStore;
     trace('worker send', req.method, req.url, { body: body.length, base: !!p.baseHash, recipe: p.recipe.length, store });
-    const tw0 = Date.now();
-    let { r, wire, err } = await sendViaWorker(req, target, body, p, hash, store, signal).catch((e) => ({ err: e }));
-    stats.workerMs += Date.now() - tw0;
-    trace('worker response', r ? r.status : 'network error', {
-      ms: Date.now() - tw0, worker: r?.headers.get('x-delta-worker'), stored: r?.headers.get('x-delta-stored'),
-      ct: r?.headers.get('content-type'), te: r?.headers.get('transfer-encoding'), err: err?.message, code: err?.cause?.code,
-    });
-    let totalWire = wire || 0;
+    let totalWire = 0, networkRetried = false;
+    async function sendAttempt(planObj, doStore) {
+      for (;;) {
+        const tw0 = Date.now();
+        const attempt = await sendViaWorker(req, target, body, planObj, hash, doStore, signal).catch((e) => ({ err: e }));
+        const ms = Date.now() - tw0;
+        stats.workerMs += ms;
+        totalWire += attempt.wire || 0;
+        trace('worker response', attempt.r ? attempt.r.status : 'network error', {
+          ms, worker: attempt.r?.headers.get('x-delta-worker'), stored: attempt.r?.headers.get('x-delta-stored'),
+          ct: attempt.r?.headers.get('content-type'), te: attempt.r?.headers.get('transfer-encoding'),
+          err: attempt.err?.message, code: attempt.err?.cause?.code,
+        });
+        // Retry at most once on a network-level failure (fbNetwork); HTTP responses (5xx/4xx/no-header) never retry.
+        if (attempt.r || networkRetried || signal?.aborted) return attempt;
+        networkRetried = true;
+        trace('worker network retry', req.method, req.url, { err: attempt.err?.message, code: attempt.err?.cause?.code });
+        await sleep(50, undefined, signal ? { signal } : undefined).catch(() => {});
+        if (signal?.aborted) return attempt;
+      }
+    }
+    let { r, err } = await sendAttempt(p, store);
 
     if (r && r.status === 409 && r.headers.get('x-delta-miss')) {
       stats.misses++;
@@ -375,8 +390,7 @@ export function createShim(cfg) {
         stats.altBaseRetries++;
         p = { baseHash: c.h, recipe: c.recipe, shared: c.n };
         store = body.length >= cfg.storeMin;
-        ({ r, wire } = await sendViaWorker(req, target, body, p, hash, store, signal).catch((e) => ({ err: e })));
-        totalWire += wire || 0;
+        ({ r, err } = await sendAttempt(p, store));
         if (!r || r.status !== 409 || !r.headers.get('x-delta-miss')) break;
         cache.delete(c.h);
         await r.arrayBuffer().catch(() => {});
@@ -385,8 +399,7 @@ export function createShim(cfg) {
       if (r && r.status === 409 && r.headers.get('x-delta-miss')) {
         p = { baseHash: null, recipe: encodeFull(body), shared: 0 };
         store = body.length >= cfg.storeMin; // a lost base must always be re-stored
-        ({ r, wire } = await sendViaWorker(req, target, body, p, hash, store, signal).catch((e) => ({ err: e })));
-        totalWire += wire || 0;
+        ({ r, err } = await sendAttempt(p, store));
       }
     }
 

@@ -89,13 +89,14 @@ async function startUpstream() {
 async function startWorker(overrides = {}) {
   const kv = fakeKV();
   const r2 = fakeR2();
-  const state = { requests: 0, fail: false, status: 0, noHeader: false };
+  const state = { requests: 0, fail: false, status: 0, noHeader: false, dropCount: 0 };
   const env = {
     PATH_SECRET: 's3cret', SHIM_TOKEN: 'tok', ALLOW_HOSTS: '127.0.0.1', ALLOW_HTTP: '1', KV: kv, R2: r2,
     ENC_KEY: Buffer.from('0123456789abcdef0123456789abcdef').toString('base64'),
     ...overrides,
   };
   const server = http.createServer(async (req, res) => {
+    if (state.dropCount > 0) { state.requests++; state.dropCount--; req.socket.destroy(); return; }
     const chunks = []; for await (const c of req) chunks.push(c);
     state.requests++;
     if (state.fail) { res.writeHead(502); return res.end('bad gateway'); }
@@ -848,6 +849,53 @@ test('shim: 4xx and missing-header fallbacks get their own counters', async () =
       assert.equal(s[reason], 1);
       assert.equal(s.fallbackWireBytes, body.length);
       assert.ok(s.wireBytes > s.fallbackWireBytes);
+    } finally { await t.stop(); }
+  }
+});
+
+test('shim: fbNetwork retries once before falling back, while 5xx/4xx/no-header never retry', async () => {
+  // Transient network drop recovers on the single retry without falling back.
+  {
+    const t = await startAll();
+    try {
+      t.w.state.dropCount = 1;
+      await fallbackPost(t);
+      const s = t.shim.stats;
+      assert.equal(t.w.state.requests, 2);
+      assert.equal(s.delta, 1);
+      assert.equal(s.fallbacks, 0);
+      assert.equal(s.fbNetwork, 0);
+      assert.equal(s.fallbackWireBytes, 0);
+    } finally { await t.stop(); }
+  }
+
+  // Persistent network drop stops after 1 retry and falls back with direct-only wire bytes.
+  {
+    const t = await startAll();
+    try {
+      t.w.state.dropCount = 5;
+      const body = await fallbackPost(t);
+      const s = t.shim.stats;
+      assert.equal(t.w.state.requests, 2);
+      assert.equal(s.fallbacks, 1);
+      assert.equal(s.fbNetwork, 1);
+      assert.equal(s.fallbackWireBytes, body.length);
+      assert.equal(s.wireBytes, body.length);
+    } finally { await t.stop(); }
+  }
+
+  // HTTP 5xx, 4xx, and missing-header responses must never be retried.
+  for (const setup of [
+    (t) => { t.w.state.fail = true; },
+    (t) => { t.w.state.status = 400; },
+    (t) => { t.w.state.noHeader = true; },
+  ]) {
+    const t = await startAll();
+    try {
+      setup(t);
+      await fallbackPost(t);
+      assert.equal(t.w.state.requests, 1);
+      assert.equal(t.shim.stats.fallbacks, 1);
     } finally { await t.stop(); }
   }
 });
